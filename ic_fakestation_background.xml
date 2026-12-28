@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- James-supplied FS logo (v0.8.4): full art as adaptive background. -->
+<bitmap xmlns:android="http://schemas.android.com/apk/res/android"
+    android:src="@drawable/ic_fakestation_bg"
+    android:gravity="fill" />

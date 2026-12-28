@@ -1,0 +1,11 @@
+Model Information:
+* title:	DVD/PS2/Wii case
+* source:	https://sketchfab.com/3d-models/dvdps2wii-case-60c2e703f9764cd6885811452802b3aa
+* author:	MacDrawz (https://sketchfab.com/MacDrawz)
+
+Model License:
+* license type:	CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
+* requirements:	Author must be credited. Commercial use is allowed.
+
+If you use this 3D model in your project be sure to copy paste this credit wherever you share it:
+This work is based on "DVD/PS2/Wii case" (https://sketchfab.com/3d-models/dvdps2wii-case-60c2e703f9764cd6885811452802b3aa) by MacDrawz (https://sketchfab.com/MacDrawz) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)

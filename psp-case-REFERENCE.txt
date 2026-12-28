@@ -1,0 +1,4 @@
+PSP case proportions reference (model NOT bundled):
+"Play Station Portable (PSP) Game Box / Game Case" by satomu (萨托姆)
+https://sketchfab.com/3d-models/play-station-portable-psp-game-box-game-case-6cf7b5fe138347889d66ea32f8b30f9b
+Checked Dec 27, 2026: Sketchfab API isDownloadable=false, license empty, download endpoint requires account authorization. No model files were downloaded or used. PSP case in FakeStation is an original procedural recreation at accurate UMD-case proportions (99x168x14mm). If the model zip is supplied under its license, it can replace the procedural shell with attribution kept here.

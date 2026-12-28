@@ -1,0 +1,9 @@
+FakeStation v0.6.0 core integration notices
+- FakeStation PS2 Core: fork of ARMSX2 (PCSX2-based), GPL-3.0. See GPL-3.0-ARMSX2-PCSX2.txt. Source: ~/workspace/fakestation-cores/armsx2-spike/src (personal build).
+- FakeStation PSP Core: fork of PPSSPP, GPL-2.0-or-later + BSD PSPSDK notice. See GPL-2.0-PPSSPP.txt. Source: ~/workspace/fakestation-cores/ppsspp-spike/ppsspp (personal build).
+- No Sony BIOS, firmware, games, logos, or assets are bundled.
+- Single-APK vendoring (both cores inside this APK) is the next step; v0.6.0 launches the installed FakeStation cores with originals as fallback.
+
+Case models:
+This work is based on "DVD/PS2/Wii case" (https://sketchfab.com/3d-models/dvdps2wii-case-60c2e703f9764cd6885811452802b3aa) by MacDrawz (https://sketchfab.com/MacDrawz) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/). Bundled optimized in assets/models/ps2case (textures downscaled 4096->1024).
+PSP UMD case: original procedural recreation. Reference only: "Play Station Portable (PSP) Game Box / Game Case" by satomu (https://sketchfab.com/satomu), https://sketchfab.com/3d-models/play-station-portable-psp-game-box-game-case-6cf7b5fe138347889d66ea32f8b30f9b — not downloaded/bundled (API isDownloadable=false, no license, checked Dec 27, 2026).

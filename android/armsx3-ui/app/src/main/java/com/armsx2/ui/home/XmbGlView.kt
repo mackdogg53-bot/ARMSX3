@@ -16,7 +16,6 @@ import java.nio.FloatBuffer
 import java.util.concurrent.locks.LockSupport
 import kotlin.math.PI
 import kotlin.math.cos
-import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.sin
 
@@ -45,21 +44,6 @@ class XmbGlView(context: Context) : TextureView(context), TextureView.SurfaceTex
      *  Always delivered on the main thread. */
     var onGlStatus: ((Boolean) -> Unit)? = null
 
-    /**
-     * The music player's Waves visualizer: how hard the song pushes XMB mode's wave now (0 at rest),
-     * read on the render thread every frame. Unset for the XMB's own background.
-     */
-    @Volatile var drive: (() -> Float)? = null
-
-    /**
-     * A lines.qrc mood to draw XMB mode's wave in ("music_1" for the Waves visualizer): its own
-     * sky, colours, placement and glare. Set before the view is shown; null for the XMB's own.
-     */
-    @Volatile var mood: String? = null
-
-    /** Moving the controller moves XMB mode's sparkles, as on the console. */
-    private val sparkleMotion = com.armsx2.ui.xmb.XmbSparkleMotion(context) { display?.rotation ?: android.view.Surface.ROTATION_0 }
-
     init {
         surfaceTextureListener = this
         // Non-opaque so that if EGL/GLES3 init ever fails and nothing renders, the layer behind
@@ -69,17 +53,13 @@ class XmbGlView(context: Context) : TextureView(context), TextureView.SurfaceTex
     }
 
     override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-        thread = RenderThread(st, w, h, context.applicationContext, drive = { drive?.invoke() ?: 0f }, mood = mood, motion = sparkleMotion) { ok -> post { onGlStatus?.invoke(ok) } }.also {
+        thread = RenderThread(st, w, h) { ok -> post { onGlStatus?.invoke(ok) } }.also {
             it.paused = windowVisibility != VISIBLE
             it.start()
         }
     }
 
-    /**
-     * Hold the wave still while the app is out of sight. A TextureView keeps its surface when the
-     * activity stops, so nothing else ends the loop: home, recents and a locked screen all left it
-     * drawing thirty frames a second that no one could see (#196).
-     */
+    /** Pauses the wave while the app is out of sight: a TextureView keeps its surface when the activity stops, so nothing else ends the loop. */
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(visibility)
         thread?.paused = visibility != VISIBLE
@@ -101,10 +81,6 @@ class XmbGlView(context: Context) : TextureView(context), TextureView.SurfaceTex
         private val surfaceTexture: SurfaceTexture,
         private var width: Int,
         private var height: Int,
-        private val appContext: Context,
-        private val drive: () -> Float,
-        private val mood: String?,
-        private val motion: com.armsx2.ui.xmb.XmbSparkleMotion,
         private val onStatus: (Boolean) -> Unit,
     ) : Thread("xmb-gl") {
         @Volatile private var running = true
@@ -119,8 +95,6 @@ class XmbGlView(context: Context) : TextureView(context), TextureView.SurfaceTex
         private var bgProg = 0
         private var waveProg = 0
         private var bgVao = 0
-        /** XMB mode's sparkles, the console's particle field (XmbParticles). */
-        private var particles: XmbParticles? = null
         private var gridVao = 0
         private var gridIndexCount = 0
         private var splineTex = 0
@@ -130,22 +104,7 @@ class XmbGlView(context: Context) : TextureView(context), TextureView.SurfaceTex
         private val cp = FloatArray(28)
         private var startNanos = 0L
 
-        // The wind on the sparkles from moving the controller, in clip-space units a second across,
-        // and how scattered a hard shake has left them. Only the controller's motion: the console's
-        // sparkles take no notice of the D-pad or the sticks (user, against the real XMB, 11-04).
-        private var sparkVelocity = 0f
-        private var sparkScatter = 0f
-        private var sparkLastNanos = 0L
-
-        // The firmware's iridescent swirl for the sparkles' colours: white until it is read.
-        private var iridTex = 0
-        private var iridLoaded = false
-
-        /** XMB mode's wave, as the console's firmware makes it; made the first time XMB mode shows. */
-        private var firmwareWave: XmbFirmwareWave? = null
-        private var firmwareWaveFailed = false
-
-        /** Parks the loop while set. Parked, not polled: a hidden wave costs no wakeups at all. */
+        /** Parks the render thread while set, rather than polling. */
         @Volatile var paused = false
             set(value) { field = value; LockSupport.unpark(this) }
 
@@ -159,10 +118,8 @@ class XmbGlView(context: Context) : TextureView(context), TextureView.SurfaceTex
             var announced = false
             while (running) {
                 if (paused) {
-                    // Woken by the setter or by finish(). park() may also return early, which
-                    // only means another pass over this check. The clock moves with the pause, so
-                    // the wave comes back where it stopped. No sensors while nothing is shown.
-                    motion.want(false)
+                    // Woken by the setter or finish(); an early return from park() just repeats this
+                    // check. The clock is advanced by the pause so the wave resumes where it stopped.
                     val parkedAt = System.nanoTime()
                     LockSupport.park(this)
                     startNanos += System.nanoTime() - parkedAt
@@ -181,98 +138,45 @@ class XmbGlView(context: Context) : TextureView(context), TextureView.SurfaceTex
                 val leftMs = FRAME_TARGET_MS - (System.nanoTime() - frameStart) / 1_000_000L
                 if (leftMs > 1) runCatching { sleep(leftMs) }
             }
-            motion.want(false)
             teardown()
         }
 
         // ---- rendering ----
         private fun drawFrame(timeSec: Float) {
-            // The sensors behind the sparkles run only while XMB mode's wave is up.
-            motion.want(com.armsx2.ui.theme.LibraryBackgroundColorPreferences.xmbModeGl)
-
-            // The library's wave; XMB mode draws the console's (below) and has no use for it.
-            if (!com.armsx2.ui.theme.LibraryBackgroundColorPreferences.xmbModeGl || firmwareWaveFailed) {
-                fillSpline(timeSec)
-                splineBuf.clear(); splineBuf.put(splineData); splineBuf.position(0)
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, splineTex)
-                GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, STEX_W, STEX_H,
-                    GLES30.GL_RED, GLES30.GL_FLOAT, splineBuf)
-            }
+            fillSpline(timeSec)
+            splineBuf.clear(); splineBuf.put(splineData); splineBuf.position(0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, splineTex)
+            GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, STEX_W, STEX_H,
+                GLES30.GL_RED, GLES30.GL_FLOAT, splineBuf)
 
             GLES30.glDisable(GLES30.GL_DEPTH_TEST)
             GLES30.glDisable(GLES30.GL_BLEND)
 
-            // background gradient (full-screen quad); a mood's wave draws its own sky instead
-            if (firmwareWave?.paintsBackground != true) {
-                GLES30.glUseProgram(bgProg)
-                GLES30.glBindVertexArray(bgVao)
-                // Gradient stops: a continuous RGB hue-cycle when enabled (peripheral style, a 14s wheel
-                // to match the theme's RGB mode); else the user-picked wave color when set (read off the
-                // pref's @Volatile fields from this GL thread); else the built-in constants.
-                val top: FloatArray
-                val bot: FloatArray
-                // Straight down by default; the monthly gradient brings its own angle.
-                var dirX = 0f
-                var dirY = 1f
-                var tMin = 0f
-                var smooth = 1f
-                if (com.armsx2.ui.theme.LibraryBackgroundColorPreferences.useMonthlyGl) {
-                    // The PS3's "Original" colour for this month and time of day (XMB mode, or the
-                    // Monthly setting). Linear, as the CSS gradients it was measured into are.
-                    val month = com.armsx2.ui.xmb.XmbOriginalColors.now()
-                    // From black while XMB mode's boot animation brings the colour up (1 otherwise).
-                    val level = com.armsx2.ui.xmb.XmbOriginalColors.bootColor
-                    top = FloatArray(3) { month.start[it] * level }
-                    bot = FloatArray(3) { month.end[it] * level }
-                    val d = com.armsx2.ui.xmb.XmbOriginalColors.shaderDirection(month.angleDeg, width, height)
-                    dirX = d[0]
-                    dirY = d[1]
-                    tMin = d[2]
-                    smooth = 0f
-                } else if (com.armsx2.ui.theme.LibraryBackgroundColorPreferences.rgbCycleGl) {
-                    bot = hsvToRgb(((timeSec / RGB_CYCLE_SEC) % 1f) * 360f, 0.92f, 0.98f)
-                    top = floatArrayOf(bot[0] * 0.20f, bot[1] * 0.20f, bot[2] * 0.20f)
-                } else {
-                    top = com.armsx2.ui.theme.LibraryBackgroundColorPreferences.glTop ?: BG_TOP
-                    bot = com.armsx2.ui.theme.LibraryBackgroundColorPreferences.glBottom ?: BG_BOT
-                }
-                GLES30.glUniform3f(GLES30.glGetUniformLocation(bgProg, "uColorStart"), top[0], top[1], top[2])
-                GLES30.glUniform3f(GLES30.glGetUniformLocation(bgProg, "uColorEnd"), bot[0], bot[1], bot[2])
-                GLES30.glUniform2f(GLES30.glGetUniformLocation(bgProg, "uDir"), dirX, dirY)
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(bgProg, "uTMin"), tMin)
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(bgProg, "uTSpan"), 1f)
-                GLES30.glUniform1f(GLES30.glGetUniformLocation(bgProg, "uSmooth"), smooth)
-                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            // background gradient (full-screen quad)
+            GLES30.glUseProgram(bgProg)
+            GLES30.glBindVertexArray(bgVao)
+            // Gradient stops: a continuous RGB hue-cycle when enabled (peripheral style, a 14s wheel
+            // to match the theme's RGB mode); else the user-picked wave color when set (read off the
+            // pref's @Volatile fields from this GL thread); else the built-in constants.
+            val top: FloatArray
+            val bot: FloatArray
+            if (com.armsx2.ui.theme.LibraryBackgroundColorPreferences.rgbCycleGl) {
+                bot = hsvToRgb(((timeSec / RGB_CYCLE_SEC) % 1f) * 360f, 0.92f, 0.98f)
+                top = floatArrayOf(bot[0] * 0.20f, bot[1] * 0.20f, bot[2] * 0.20f)
+            } else {
+                top = com.armsx2.ui.theme.LibraryBackgroundColorPreferences.glTop ?: BG_TOP
+                bot = com.armsx2.ui.theme.LibraryBackgroundColorPreferences.glBottom ?: BG_BOT
             }
-
-            // XMB mode: the console's own wave (XmbFirmwareWave), in place of the library's.
-            val xmb = com.armsx2.ui.theme.LibraryBackgroundColorPreferences.xmbModeGl
-            if (xmb && !firmwareWaveFailed) {
-                val wave = firmwareWave ?: runCatching {
-                    XmbFirmwareWave(appContext, mood?.let { com.armsx2.ui.xmb.XmbWaveFirmware.mood(it) }).also { it.init() }
-                }
-                    .onFailure { Log.w(TAG, "XMB wave init failed", it); firmwareWaveFailed = true }
-                    .getOrNull()?.also { firmwareWave = it }
-                if (wave != null) {
-                    // A song pushing it (the Waves visualizer) also brightens it a little on the beat.
-                    val push = drive()
-                    wave.drive = push
-                    wave.draw(timeSec, width, height, com.armsx2.ui.xmb.XmbOriginalColors.bootWave * (1f + push * 0.35f))
-                    drawParticles()
-                    return
-                }
-            }
+            GLES30.glUniform3f(GLES30.glGetUniformLocation(bgProg, "uColorStart"), top[0], top[1], top[2])
+            GLES30.glUniform3f(GLES30.glGetUniformLocation(bgProg, "uColorEnd"), bot[0], bot[1], bot[2])
+            GLES30.glUniform2f(GLES30.glGetUniformLocation(bgProg, "uDir"), 0f, 1f)
+            GLES30.glUniform1f(GLES30.glGetUniformLocation(bgProg, "uTMin"), 0f)
+            GLES30.glUniform1f(GLES30.glGetUniformLocation(bgProg, "uTSpan"), 1f)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
             // wave mesh, alpha-blended over the gradient
             GLES30.glEnable(GLES30.GL_BLEND)
-            if (xmb) {
-                // The view is not opaque, and a plain blend lowers the surface's alpha under the wave,
-                // which let the still picture behind the view tint it blue (seen over the black at the
-                // start of XMB mode's boot). XMB mode keeps the surface opaque.
-                GLES30.glBlendFuncSeparate(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA, GLES30.GL_ZERO, GLES30.GL_ONE)
-            } else {
-                GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-            }
+            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
             GLES30.glUseProgram(waveProg)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, splineTex)
@@ -297,78 +201,13 @@ class XmbGlView(context: Context) : TextureView(context), TextureView.SurfaceTex
             GLES30.glUniform1f(u("ffdYAmp"), FFD_Y_AMP)
             GLES30.glUniform1f(u("ffdZAmp"), FFD_Z_AMP)
             GLES30.glUniform1f(u("zDetailScale"), Z_DETAIL_SCALE)
-            // XMB mode: the console's band, lower on the screen and fanning out at the edges.
-            GLES30.glUniform1f(u("uXmb"), if (com.armsx2.ui.theme.LibraryBackgroundColorPreferences.xmbModeGl) 1f else 0f)
-            // The wave comes up on its own, over black, at the start of XMB mode's boot animation.
-            val waveLevel = if (com.armsx2.ui.theme.LibraryBackgroundColorPreferences.useMonthlyGl) com.armsx2.ui.xmb.XmbOriginalColors.bootWave else 1f
-            GLES30.glUniform1f(u("opacity"), OPACITY * waveLevel)
+            GLES30.glUniform1f(u("opacity"), OPACITY)
             GLES30.glUniform1f(u("brightness"), BRIGHTNESS)
             GLES30.glUniform1f(u("fresnelPower"), FRESNEL_POWER)
             GLES30.glUniform1f(u("fresnelScale"), FRESNEL_SCALE)
             GLES30.glBindVertexArray(gridVao)
             GLES30.glDrawElements(GLES30.GL_TRIANGLE_STRIP, gridIndexCount, GLES30.GL_UNSIGNED_SHORT, 0)
             GLES30.glBindVertexArray(0)
-
-        }
-
-        /**
-         * The console's sparkles (XmbParticles): born on the wave's surface as it is this frame, moved
-         * on, and drawn over it. Kept out of XMB mode's boot, as the console keeps them out of its own:
-         * they come in with the icons.
-         */
-        private fun drawParticles() {
-            val dt = stepSparkMotion()
-            val wave = firmwareWave ?: return
-            val p = particles ?: return
-            // The wave's projection (XmbWaveModel.update), which the particles' camera shares.
-            val aspect = width.toFloat() / height.coerceAtLeast(1)
-            val sx = WAVE_SY / maxOf(aspect, 16f / 9f)
-            val sy = sx * aspect
-            p.setWave(wave.controlPoints, sx, sy)
-            // The wind, from clip-space units a second into world ones at the field's middle depth.
-            p.step(dt, sparkVelocity * FIELD_DEPTH / sx, 0f, sparkScatter)
-            val level = com.armsx2.ui.xmb.XmbOriginalColors.bootWave * com.armsx2.ui.xmb.XmbOriginalColors.bootSparkles
-            p.draw(sx, sy, level, iridescentTexture(), if (iridLoaded) 1f else 0f)
-        }
-
-        /**
-         * The wind on the sparkle field from the controller's motion (XmbSparkleMotion's push, in g):
-         * the push speeds it up, friction slows it, so a swing carries the sparkles the way the pad
-         * went and a tip keeps them drifting downhill. A hard shake scatters them, fading out.
-         */
-        private fun stepSparkMotion(): Float {
-            val now = System.nanoTime()
-            val dt = if (sparkLastNanos == 0L) 0f else ((now - sparkLastNanos) / 1e9f).coerceIn(0f, 0.1f)
-            sparkLastNanos = now
-            sparkVelocity = ((sparkVelocity + motion.push * SPARK_PUSH * dt) * exp(-SPARK_FRICTION * dt))
-                .coerceIn(-SPARK_MAX_SPEED, SPARK_MAX_SPEED)
-            sparkScatter = maxOf(sparkScatter * exp(-SPARK_SCATTER_FADE * dt), motion.shake)
-            return dt
-        }
-
-        /** The iridescent swirl, uploaded once the firmware has been read (white until then). */
-        private fun iridescentTexture(): Int {
-            if (iridTex == 0) {
-                val t = IntArray(1)
-                GLES30.glGenTextures(1, t, 0)
-                iridTex = t[0]
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, iridTex)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-                val white = ByteBuffer.allocateDirect(4).put(byteArrayOf(-1, -1, -1, -1)).also { it.position(0) }
-                GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, 1, 1, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, white)
-            }
-            if (!iridLoaded) {
-                com.armsx2.ui.xmb.XmbWaveFirmware.iridescent?.let { px ->
-                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, iridTex)
-                    val buf = ByteBuffer.allocateDirect(px.size).put(px).also { it.position(0) }
-                    GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, 128, 128, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
-                    iridLoaded = true
-                }
-            }
-            return iridTex
         }
 
         /** Port of linkev writeDisplacementTexture: 28 control points per row from band + legacy
@@ -413,10 +252,6 @@ class XmbGlView(context: Context) : TextureView(context), TextureView.SurfaceTex
             bgProg = link(BG_VS, BG_FS)
             waveProg = link(WAVE_VS, WAVE_FS)
             bgVao = makeFullscreenQuad()
-            // The sparkles failing to come up must not take the wave down with them.
-            particles = runCatching { XmbParticles().also { it.init() } }
-                .onFailure { Log.w(TAG, "XMB sparkles init failed", it) }
-                .getOrNull()
             makeGrid(100)
             makeSplineTexture()
         }
@@ -551,11 +386,8 @@ class XmbGlView(context: Context) : TextureView(context), TextureView.SurfaceTex
         // Gradient: a bold "eye-candy" PS3 blue. linkev's raw values (near-black -> #2559B3) read
         // as muted navy on-device, so the top is lifted to a deep blue and the bottom pushed to a
         // vivid bright royal blue. Tuned by eye against the reference on the RP6 panel.
-        // ARMSX3 purple, to match the default Purple theme accent (0xFFC7A6FF).
-        // ARMSX2's blue gradient is what made the library still look like ARMSX2
-        // even after the accent changed. Linear 0..1 RGB, not sRGB bytes.
-        private val BG_TOP = floatArrayOf(0.06f, 0.03f, 0.16f)
-        private val BG_BOT = floatArrayOf(0.48f, 0.30f, 0.92f)
+        private val BG_TOP = floatArrayOf(0.02f, 0.07f, 0.20f)
+        private val BG_BOT = floatArrayOf(0.18f, 0.46f, 0.96f)
         // Continuous RGB hue-cycle ("RGB" background mode): full wheel in this many seconds, matching
         // the theme's 14s RGB cycle.
         private const val RGB_CYCLE_SEC = 14f
@@ -578,8 +410,6 @@ class XmbGlView(context: Context) : TextureView(context), TextureView.SurfaceTex
         private const val FLOW_SPEED = 0.18f
         private const val TENSION = 0.12f
         private const val DAMPING = 0.0001f
-        // Not "length": as a shader uniform that name shadows GLSL's built-in length(), which Mali's
-        // compiler rejects, so the wave never started there. Fix contributed by ygordreyer (ARMSX2 PR #879).
         private const val WAVE_LENGTH = 0.306001f
         private const val SPACING = 407.658f
         private const val TIME_STEP = 1.0f
@@ -617,22 +447,6 @@ void main() {
   gl_Position = vec4(aPos, 0.0, 1.0);
 }"""
 
-        // The sparkles' wind from moving the controller (XmbSparkleMotion): slow, as on the console. A
-        // firm swing drifts the field a few hundredths of the screen a second, a 15 degree tip about
-        // as much, never faster than a tenth of the screen a second, and it glides to a stop over a
-        // couple of seconds. (User 11-04: five times this was "far too fast" against the real XMB.)
-        private const val SPARK_PUSH = 1.2f
-        private const val SPARK_FRICTION = 0.8f
-        private const val SPARK_MAX_SPEED = 0.2f
-        private const val SPARK_SCATTER_FADE = 2.5f
-
-        /** XmbWaveModel's projection height (its SY), which the particles' camera shares. */
-        private const val WAVE_SY = 2.0057f
-
-        /** The sparkle field's middle distance from the camera (the RSX capture's median clip w). */
-        private const val FIELD_DEPTH = 8.6f
-
-
         private const val BG_FS = """#version 300 es
 precision highp float;
 in vec2 vUvYDown;
@@ -642,11 +456,10 @@ uniform vec3 uColorEnd;
 uniform vec2 uDir;
 uniform float uTMin;
 uniform float uTSpan;
-uniform float uSmooth;
 void main() {
   float t = dot(vUvYDown, uDir);
   float u = clamp((t - uTMin) / max(uTSpan, 1e-6), 0.0, 1.0);
-  float g = mix(u, u * u * (3.0 - 2.0 * u), uSmooth);
+  float g = u * u * (3.0 - 2.0 * u);
   // No gamma encode: pow(1/2.2) brightened but also washed the blue out to grey. The bottom
   // colour is boosted via linkev's own gradient multiplier instead (see BG_BOT), which keeps
   // the deep-blue saturation of the reference.
@@ -676,19 +489,11 @@ uniform float zDetailScale;
 uniform vec3 ffdScale1;
 uniform vec3 ffdScale2;
 uniform vec3 ffdOffset;
-uniform float uXmb;
 out vec3 vPos;
-out float vDepth;
 void main() {
   vec3 p = vec3(aPos.x, 0.0, aPos.y);
   vec2 uv = (aPos + 1.0) * 0.5;
   p.y = texture(uSplineTex, uv).r;
-  // XMB mode: measured against frames of the console's boot and XMB (1080p). Its band is a fifth of
-  // the screen tall at the left edge, a ninth in the middle and a sixth at the right, sits a little
-  // below the middle and drops toward the right; this one was half that and level.
-  float fan = 0.05 + 0.11 * aPos.x * aPos.x - 0.02 * aPos.x;
-  p.y += uXmb * (aPos.y * fan - 0.15 - 0.08 * aPos.x);
-  vDepth = aPos.y;
   vec3 ffd1 = p * ffdScale1 + ffdOffset;
   vec3 ffd2 = p * ffdScale2 + ffdOffset;
   p.y += sin(ffd1.x + uTime * flowSpeed) * ffdYAmp;
@@ -713,21 +518,16 @@ void main() {
         private const val WAVE_FS = """#version 300 es
 precision highp float;
 in vec3 vPos;
-in float vDepth;
 out vec4 oColor;
 uniform float opacity;
 uniform float brightness;
 uniform float fresnelPower;
 uniform float fresnelScale;
-uniform float uXmb;
 void main() {
   vec3 dx = dFdx(vPos);
   vec3 dy = dFdy(vPos);
   vec3 N = normalize(cross(dx, dy));
   float F = fresnelScale * pow(1.0 + dot(vec3(0.0, 0.0, -1.0), N), fresnelPower);
-  // XMB mode: the console's band is a sheet of light, milky across its whole depth and brightest
-  // along its upper edge, not only lit where it turns edge-on.
-  F += uXmb * (0.10 + 0.24 * smoothstep(-0.6, 1.0, vDepth));
   oColor = vec4(vec3(1.0), F * opacity * brightness);
 }"""
     }

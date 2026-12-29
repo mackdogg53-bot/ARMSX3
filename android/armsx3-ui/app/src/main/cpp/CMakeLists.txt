@@ -5,6 +5,7 @@ cmake_minimum_required(VERSION 3.10)
 # _armsx3_* entry points. adrenotools lives HERE rather than in the core, so the
 # emulator stays free of a Qualcomm-specific dependency.
 project("armsx3-jni")
+add_compile_options(-w)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_POSITION_INDEPENDENT_CODE on)

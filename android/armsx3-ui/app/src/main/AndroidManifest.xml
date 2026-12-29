@@ -86,7 +86,7 @@
         android:fullBackupContent="@xml/backup_rules"
         android:largeHeap="true"
         android:icon="@mipmap/ic_fakestation"
-        android:label="${appLabel}"
+        android:label="${FakeStation}"
         android:networkSecurityConfig="@xml/network_security_config"
         android:roundIcon="@mipmap/ic_fakestation"
         android:supportsRtl="true"

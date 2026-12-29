@@ -42,6 +42,8 @@ jobs:
       CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime,time_macros
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
+            CFLAGS: -w
+      CXXFLAGS: -w
     steps:
       - uses: actions/checkout@v4
         with:
